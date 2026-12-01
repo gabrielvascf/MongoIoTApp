@@ -18,7 +18,9 @@ use mongodb::{
 use serde::{Deserialize, Serialize};
 use std::{env, net::SocketAddr, time::Duration};
 use tokio::{
-    net::TcpSocket, sync::{mpsc, oneshot}, time::{Instant, sleep_until},
+    net::TcpSocket,
+    sync::{mpsc, oneshot},
+    time::{Instant, sleep_until},
 };
 
 const LISTEN_BACKLOG: u32 = 4096;
@@ -107,6 +109,17 @@ struct ReadingPoint {
 #[derive(Serialize)]
 struct ReadingsResponse {
     readings: Vec<ReadingPoint>,
+    averages: ReadingAverages,
+}
+
+#[derive(Default, Serialize)]
+struct ReadingAverages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    humidity_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soil_ph: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature_c: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -261,6 +274,30 @@ async fn list_readings(
         "device_id": device_id,
         "timestamp": time_range,
     };
+    let mut averages_cursor = state
+        .readings
+        .aggregate(vec![
+            doc! { "$match": filter.clone() },
+            doc! {
+                "$group": {
+                    "_id": Bson::Null,
+                    "humidity_percent": { "$avg": "$humidity_percent" },
+                    "soil_ph": { "$avg": "$soil_ph" },
+                    "temperature_c": { "$avg": "$temperature_c" },
+                }
+            },
+        ])
+        .await
+        .map_err(ApiError::Database)?;
+    let averages = match averages_cursor
+        .try_next()
+        .await
+        .map_err(ApiError::Database)?
+    {
+        Some(document) => reading_averages(&document)?,
+        None => ReadingAverages::default(),
+    };
+
     let mut cursor = state
         .readings
         .find(filter)
@@ -274,7 +311,7 @@ async fn list_readings(
     }
     // A consulta busca os registros mais recentes primeiro e a interface plota em ordem temporal.
     readings.reverse();
-    Ok(Json(ReadingsResponse { readings }))
+    Ok(Json(ReadingsResponse { readings, averages }))
 }
 
 async fn create_reading(
@@ -616,9 +653,17 @@ fn reading_point(document: &Document) -> Result<ReadingPoint, ApiError> {
     })
 }
 
+fn reading_averages(document: &Document) -> Result<ReadingAverages, ApiError> {
+    Ok(ReadingAverages {
+        humidity_percent: optional_number(document, "humidity_percent")?,
+        soil_ph: optional_number(document, "soil_ph")?,
+        temperature_c: optional_number(document, "temperature_c")?,
+    })
+}
+
 fn optional_number(document: &Document, field: &str) -> Result<Option<f64>, ApiError> {
     match document.get(field) {
-        None => Ok(None),
+        None | Some(Bson::Null) => Ok(None),
         Some(Bson::Double(value)) => Ok(Some(*value)),
         Some(Bson::Int32(value)) => Ok(Some(f64::from(*value))),
         Some(Bson::Int64(value)) => Ok(Some(*value as f64)),
@@ -733,6 +778,19 @@ mod tests {
         assert_eq!(point.timestamp_ms, 1_795_548_600_000);
         assert_eq!(point.soil_ph, Some(6.5));
         assert_eq!(point.humidity_percent, None);
+    }
+
+    #[test]
+    fn response_includes_averages_and_omits_unmeasured_metrics() {
+        let document = doc! {
+            "humidity_percent": 54.25,
+            "soil_ph": Bson::Null,
+        };
+        let averages = reading_averages(&document).unwrap();
+
+        assert_eq!(averages.humidity_percent, Some(54.25));
+        assert_eq!(averages.soil_ph, None);
+        assert_eq!(averages.temperature_c, None);
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 # Solo Vivo frontend
 
-Painel React + TypeScript para visualizar as leituras de sensores de solo. O estilo usa Tailwind CSS.
+Painel React + TypeScript para visualizar as leituras de sensores de solo. O estilo usa Tailwind CSS. É possível escolher períodos predefinidos ou datas e horas personalizadas; os gráficos exibem os pontos e a média de cada medição no intervalo consultado.
 
 ## Desenvolvimento local
 
