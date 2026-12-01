@@ -55,8 +55,6 @@ const periods: { value: Period; label: string }[] = [
   { value: 720, label: '30 dias' },
 ];
 
-const MAX_READINGS_PER_DEVICE = 30 * 24 * 60;
-
 function toDateTimeLocal(date: Date): string {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
     .toISOString()
@@ -815,16 +813,12 @@ function App() {
 
             <footer className="mt-5 flex flex-col gap-1 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
               <span>
-                Exibindo até{' '}
-                {MAX_READINGS_PER_DEVICE.toLocaleString('pt-BR')} leituras para{' '}
-                {selectedDevice || '—'}
+                Resultados para {selectedDevice || '—'}
               </span>
               <span>
-                {readings.length === MAX_READINGS_PER_DEVICE
-                  ? 'Limite mensal de resultados atingido.'
-                  : readings.length === 1
-                    ? '1 leitura encontrada'
-                    : `${readings.length.toLocaleString('pt-BR')} leituras encontradas`}
+                {readings.length === 1
+                  ? '1 leitura encontrada'
+                  : `${readings.length.toLocaleString('pt-BR')} leituras encontradas`}
               </span>
             </footer>
           </>
