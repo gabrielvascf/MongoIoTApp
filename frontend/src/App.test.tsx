@@ -9,6 +9,11 @@ const readings = [
     temperature_c: 22.8,
   },
 ];
+const averages = {
+  humidity_percent: 52.1,
+  soil_ph: 6.3,
+  temperature_c: 20.5,
+};
 let requestedUrls: string[] = [];
 
 beforeEach(() => {
@@ -18,7 +23,7 @@ beforeEach(() => {
     requestedUrls.push(url);
     const body = url === '/api/devices'
       ? ['sensor-estufa']
-      : { readings };
+      : { readings, averages };
 
     return Promise.resolve({
       ok: true,
@@ -42,6 +47,32 @@ test('loads device readings and displays the sensor dashboard', async () => {
   expect(screen.getByRole('heading', { name: 'Humidade do solo' })).toBeInTheDocument();
   expect(screen.getByRole('img', { name: 'Gráfico de humidade do solo' })).toBeInTheDocument();
   expect(screen.getByText('1 leitura encontrada')).toBeInTheDocument();
+  expect(screen.getByText('Média no período: 52,1 %')).toBeInTheDocument();
+});
+
+test('loads readings for a custom date and time range', async () => {
+  render(<App />);
+  await screen.findByRole('option', { name: 'sensor-estufa' });
+
+  const from = '2026-11-20T08:30';
+  const to = '2026-11-22T17:45';
+  fireEvent.change(screen.getByLabelText('Data e hora inicial'), {
+    target: { value: from },
+  });
+  fireEvent.change(screen.getByLabelText('Data e hora final'), {
+    target: { value: to },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Aplicar período' }));
+
+  await waitFor(() => {
+    const latestRequest = requestedUrls
+      .filter((url) => url.startsWith('/api/readings?'))
+      .pop();
+    expect(latestRequest).toBeDefined();
+    const query = new URLSearchParams(latestRequest?.split('?')[1]);
+    expect(query.get('from')).toBe(new Date(from).toISOString());
+    expect(query.get('to')).toBe(new Date(to).toISOString());
+  });
 });
 
 test('reloads readings when the selected period changes', async () => {

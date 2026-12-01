@@ -9,6 +9,8 @@ type Reading = {
   temperature_c?: number;
 };
 
+type ReadingAverages = Partial<Record<MetricKey, number>>;
+type ReadingsResponse = { readings: Reading[]; averages: ReadingAverages };
 type Period = 24 | 168 | 720;
 type MetricKey = 'humidity_percent' | 'soil_ph' | 'temperature_c';
 
@@ -53,7 +55,11 @@ const periods: { value: Period; label: string }[] = [
   { value: 720, label: '30 dias' },
 ];
 
-const MAX_READINGS_PER_DEVICE = 30 * 24 * 60;
+function toDateTimeLocal(date: Date): string {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, 16);
+}
 
 async function getJson<T>(
   url: string,
@@ -86,10 +92,17 @@ function isDeviceList(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((device) => typeof device === 'string');
 }
 
-function isReadingsResponse(value: unknown): value is { readings: Reading[] } {
+function isReadingsResponse(value: unknown): value is ReadingsResponse {
+  if (
+    !isRecord(value) ||
+    !Array.isArray(value.readings) ||
+    !isRecord(value.averages)
+  ) {
+    return false;
+  }
+
+  const averages = value.averages;
   return (
-    isRecord(value) &&
-    Array.isArray(value.readings) &&
     value.readings.every(
       (reading) =>
         isRecord(reading) &&
@@ -101,6 +114,12 @@ function isReadingsResponse(value: unknown): value is { readings: Reading[] } {
             (typeof reading[metric.key] === 'number' &&
               Number.isFinite(reading[metric.key])),
         ),
+    ) &&
+    metrics.every(
+      (metric) =>
+        averages[metric.key] === undefined ||
+        (typeof averages[metric.key] === 'number' &&
+          Number.isFinite(averages[metric.key])),
     )
   );
 }
@@ -320,8 +339,19 @@ function SensorChart({
 function App() {
   const [devices, setDevices] = useState<string[]>([]);
   const [selectedDevice, setSelectedDevice] = useState('');
-  const [period, setPeriod] = useState<Period>(24);
+  const [period, setPeriod] = useState<Period | 'custom'>(24);
+  const [customFrom, setCustomFrom] = useState(() =>
+    toDateTimeLocal(new Date(Date.now() - 24 * 60 * 60 * 1000)),
+  );
+  const [customTo, setCustomTo] = useState(() =>
+    toDateTimeLocal(new Date()),
+  );
+  const [appliedCustomRange, setAppliedCustomRange] = useState<{
+    from: string;
+    to: string;
+  } | null>(null);
   const [readings, setReadings] = useState<Reading[]>([]);
+  const [averages, setAverages] = useState<ReadingAverages>({});
   const [devicesLoading, setDevicesLoading] = useState(true);
   const [readingsLoading, setReadingsLoading] = useState(false);
   const [error, setError] = useState('');
@@ -361,13 +391,24 @@ function App() {
   useEffect(() => {
     if (!selectedDevice) {
       setReadings([]);
+      setAverages({});
       setReadingsLoading(false);
       return;
     }
 
+    let from: Date;
+    let to: Date;
+    if (period === 'custom') {
+      if (!appliedCustomRange) {
+        return;
+      }
+      from = new Date(appliedCustomRange.from);
+      to = new Date(appliedCustomRange.to);
+    } else {
+      to = new Date();
+      from = new Date(to.getTime() - period * 60 * 60 * 1000);
+    }
     const controller = new AbortController();
-    const to = new Date();
-    const from = new Date(to.getTime() - period * 60 * 60 * 1000);
     const query = new URLSearchParams({
       device_id: selectedDevice,
       from: from.toISOString(),
@@ -376,6 +417,7 @@ function App() {
 
     setReadingsLoading(true);
     setReadings([]);
+    setAverages({});
     setError('');
 
     getJson(
@@ -383,7 +425,10 @@ function App() {
       controller.signal,
       isReadingsResponse,
     )
-      .then((result) => setReadings(result.readings))
+      .then((result) => {
+        setReadings(result.readings);
+        setAverages(result.averages);
+      })
       .catch((cause: unknown) => {
         if (!controller.signal.aborted) {
           setError(
@@ -400,7 +445,28 @@ function App() {
       });
 
     return () => controller.abort();
-  }, [selectedDevice, period, refreshKey]);
+  }, [selectedDevice, period, appliedCustomRange, refreshKey]);
+
+  function applyCustomRange() {
+    const from = new Date(customFrom);
+    const to = new Date(customTo);
+    if (
+      !customFrom ||
+      !customTo ||
+      !Number.isFinite(from.getTime()) ||
+      !Number.isFinite(to.getTime()) ||
+      from.getTime() > to.getTime()
+    ) {
+      setError('Selecione um intervalo válido: a data inicial deve ser anterior à final.');
+      return;
+    }
+
+    setAppliedCustomRange({
+      from: from.toISOString(),
+      to: to.toISOString(),
+    });
+    setPeriod('custom');
+  }
 
   const latestValues = useMemo(() => {
     return metrics.map((metric) => {
@@ -480,67 +546,100 @@ function App() {
             </p>
           </div>
 
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-            <label className="flex min-w-56 flex-col gap-1.5 text-xs font-semibold text-slate-500">
-              DISPOSITIVO
-              <span className="relative">
-                <select
-                  aria-label="Dispositivo"
-                  className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white pl-3.5 pr-10 text-sm font-medium text-slate-800 shadow-sm outline-none transition focus:border-emerald-600 focus:ring-4 focus:ring-emerald-600/10 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
-                  disabled={!hasDevice || devicesLoading}
-                  onChange={(event) => setSelectedDevice(event.target.value)}
-                  value={selectedDevice}
-                >
-                  {devices.length === 0 ? (
-                    <option value="">
-                      {devicesLoading ? 'Carregando…' : 'Sem dispositivos'}
-                    </option>
-                  ) : (
-                    devices.map((device) => (
-                      <option key={device} value={device}>
-                        {device}
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+              <label className="flex min-w-56 flex-col gap-1.5 text-xs font-semibold text-slate-500">
+                DISPOSITIVO
+                <span className="relative">
+                  <select
+                    aria-label="Dispositivo"
+                    className="h-11 w-full appearance-none rounded-xl border border-slate-200 bg-white pl-3.5 pr-10 text-sm font-medium text-slate-800 shadow-sm outline-none transition focus:border-emerald-600 focus:ring-4 focus:ring-emerald-600/10 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
+                    disabled={!hasDevice || devicesLoading}
+                    onChange={(event) => setSelectedDevice(event.target.value)}
+                    value={selectedDevice}
+                  >
+                    {devices.length === 0 ? (
+                      <option value="">
+                        {devicesLoading ? 'Carregando…' : 'Sem dispositivos'}
                       </option>
-                    ))
-                  )}
-                </select>
-                <Icon
-                  name="chevron"
-                  className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
-                />
-              </span>
-            </label>
+                    ) : (
+                      devices.map((device) => (
+                        <option key={device} value={device}>
+                          {device}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                  <Icon
+                    name="chevron"
+                    className="pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                  />
+                </span>
+              </label>
 
-            <div className="flex h-11 items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
-              {periods.map((option) => (
-                <button
-                  aria-pressed={period === option.value}
-                  className={`h-full rounded-lg px-3 text-xs font-semibold transition sm:px-3.5 ${
-                    period === option.value
-                      ? 'bg-emerald-700 text-white shadow-sm'
-                      : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
-                  }`}
-                  key={option.value}
-                  onClick={() => setPeriod(option.value)}
-                  type="button"
-                >
-                  {option.label}
-                </button>
-              ))}
+              <div className="flex h-11 items-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-sm">
+                {periods.map((option) => (
+                  <button
+                    aria-pressed={period === option.value}
+                    className={`h-full rounded-lg px-3 text-xs font-semibold transition sm:px-3.5 ${
+                      period === option.value
+                        ? 'bg-emerald-700 text-white shadow-sm'
+                        : 'text-slate-500 hover:bg-slate-100 hover:text-slate-800'
+                    }`}
+                    key={option.value}
+                    onClick={() => setPeriod(option.value)}
+                    type="button"
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                aria-label="Atualizar dados"
+                className="flex h-11 w-11 items-center justify-center self-end rounded-xl border border-slate-200 bg-white text-slate-600 shadow-sm transition hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!hasDevice || readingsLoading}
+                onClick={() => setRefreshKey((key) => key + 1)}
+                title="Atualizar dados"
+                type="button"
+              >
+                <Icon
+                  name="refresh"
+                  className={`h-[18px] w-[18px] ${readingsLoading ? 'animate-spin' : ''}`}
+                />
+              </button>
             </div>
 
-            <button
-              aria-label="Atualizar dados"
-              className="flex h-11 w-11 items-center justify-center self-end rounded-xl border border-slate-200 bg-white text-slate-600 shadow-sm transition hover:border-emerald-200 hover:bg-emerald-50 hover:text-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={!hasDevice || readingsLoading}
-              onClick={() => setRefreshKey((key) => key + 1)}
-              title="Atualizar dados"
-              type="button"
-            >
-              <Icon
-                name="refresh"
-                className={`h-[18px] w-[18px] ${readingsLoading ? 'animate-spin' : ''}`}
-              />
-            </button>
+            <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3 shadow-sm sm:flex-row sm:items-end">
+              <label className="flex min-w-48 flex-1 flex-col gap-1.5 text-xs font-semibold text-slate-500">
+                INÍCIO
+                <input
+                  aria-label="Data e hora inicial"
+                  className="h-10 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-800 outline-none transition focus:border-emerald-600 focus:ring-4 focus:ring-emerald-600/10"
+                  onChange={(event) => setCustomFrom(event.target.value)}
+                  type="datetime-local"
+                  value={customFrom}
+                />
+              </label>
+              <label className="flex min-w-48 flex-1 flex-col gap-1.5 text-xs font-semibold text-slate-500">
+                FIM
+                <input
+                  aria-label="Data e hora final"
+                  className="h-10 rounded-lg border border-slate-200 px-3 text-sm font-medium text-slate-800 outline-none transition focus:border-emerald-600 focus:ring-4 focus:ring-emerald-600/10"
+                  onChange={(event) => setCustomTo(event.target.value)}
+                  type="datetime-local"
+                  value={customTo}
+                />
+              </label>
+              <button
+                className="h-10 rounded-lg bg-emerald-700 px-4 text-sm font-semibold text-white transition hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!hasDevice || readingsLoading}
+                onClick={applyCustomRange}
+                type="button"
+              >
+                Aplicar período
+              </button>
+            </div>
           </div>
         </section>
 
@@ -700,6 +799,10 @@ function App() {
                             {formatTimestamp(lastSample.timestamp_ms)}
                           </p>
                         )}
+                        <p className="mt-1 text-xs font-medium text-slate-500">
+                          Média no período:{' '}
+                          {formatValue(averages[metric.key], metric.unit)}
+                        </p>
                       </div>
                     </div>
                     <SensorChart metric={metric} readings={readings} />
@@ -710,16 +813,12 @@ function App() {
 
             <footer className="mt-5 flex flex-col gap-1 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
               <span>
-                Exibindo até{' '}
-                {MAX_READINGS_PER_DEVICE.toLocaleString('pt-BR')} leituras para{' '}
-                {selectedDevice || '—'}
+                Resultados para {selectedDevice || '—'}
               </span>
               <span>
-                {readings.length === MAX_READINGS_PER_DEVICE
-                  ? 'Limite mensal de resultados atingido.'
-                  : readings.length === 1
-                    ? '1 leitura encontrada'
-                    : `${readings.length.toLocaleString('pt-BR')} leituras encontradas`}
+                {readings.length === 1
+                  ? '1 leitura encontrada'
+                  : `${readings.length.toLocaleString('pt-BR')} leituras encontradas`}
               </span>
             </footer>
           </>

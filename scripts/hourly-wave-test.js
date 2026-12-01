@@ -86,7 +86,7 @@ export default function () {
         body,
         {
           headers: { 'Content-Type': 'application/json' },
-          timeout: '5s',
+          timeout: '1s',
         },
       ];
     });

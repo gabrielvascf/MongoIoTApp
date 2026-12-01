@@ -11,20 +11,25 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use mongodb::{
-    Client, Collection, IndexModel,
+    Client, Collection, Database,
     bson::{Bson, DateTime, Document, doc},
+    options::{TimeseriesGranularity, TimeseriesOptions},
 };
 use serde::{Deserialize, Serialize};
 use std::{env, net::SocketAddr, time::Duration};
 use tokio::{
+    net::TcpSocket,
     sync::{mpsc, oneshot},
     time::{Instant, sleep_until},
 };
 
-const MAX_READINGS_PER_DEVICE: i64 = 30 * 24 * 60;
+const LISTEN_BACKLOG: u32 = 4096;
+
+const MAX_READINGS_PER_REQUEST: usize = 6000;
 const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(10);
-const MAX_DOCUMENTS_PER_WRITE: usize = 500;
+const MAX_DOCUMENTS_PER_WRITE: usize = 1000;
 const WRITE_QUEUE_CAPACITY: usize = 128;
+const READINGS_COLLECTION: &str = "readings_ts";
 
 type WriteResult = Result<Vec<String>, ()>;
 
@@ -103,6 +108,17 @@ struct ReadingPoint {
 #[derive(Serialize)]
 struct ReadingsResponse {
     readings: Vec<ReadingPoint>,
+    averages: ReadingAverages,
+}
+
+#[derive(Default, Serialize)]
+struct ReadingAverages {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    humidity_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    soil_ph: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature_c: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -122,15 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let client = Client::with_uri_str(&mongo_uri).await?;
     let database = client.database(&database_name);
-    let readings = database.collection::<Document>("readings");
-    // Este índice acelera consultas das leituras de um dispositivo por horário.
-    readings
-        .create_index(
-            IndexModel::builder()
-                .keys(doc! { "device_id": 1, "timestamp": -1 })
-                .build(),
-        )
-        .await?;
+    ensure_readings_timeseries_collection(&database).await?;
+    let readings = database.collection::<Document>(READINGS_COLLECTION);
 
     let (write_queue, write_receiver) = mpsc::channel(WRITE_QUEUE_CAPACITY);
     tokio::spawn(run_write_worker(readings.clone(), write_receiver));
@@ -149,9 +158,62 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/readings/batch", post(create_reading_batch))
         .with_state(state);
 
-    let listener = tokio::net::TcpListener::bind(address).await?;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(not(windows))]
+    socket.set_reuseaddr(true)?;
+    socket.bind(address)?;
+    let listener = socket.listen(LISTEN_BACKLOG)?;
     println!("Server listening on {address}");
     axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn ensure_readings_timeseries_collection(
+    database: &Database,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut collections = database.list_collections().await?;
+    while let Some(collection) = collections.try_next().await? {
+        if collection.name != READINGS_COLLECTION {
+            continue;
+        }
+
+        let is_expected_timeseries =
+            collection
+                .options
+                .timeseries
+                .as_ref()
+                .is_some_and(|options| {
+                    options.time_field == "timestamp"
+                        && options.meta_field.as_deref() == Some("device_id")
+                        && options.granularity.as_ref() == Some(&TimeseriesGranularity::Minutes)
+                });
+        if is_expected_timeseries {
+            return Ok(());
+        }
+
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "MongoDB collection '{READINGS_COLLECTION}' exists but is not configured as the expected time-series collection"
+            ),
+        )
+        .into());
+    }
+
+    database
+        .create_collection(READINGS_COLLECTION)
+        .timeseries(
+            TimeseriesOptions::builder()
+                .time_field("timestamp")
+                .meta_field(Some("device_id".to_owned()))
+                .granularity(TimeseriesGranularity::Minutes)
+                .build(),
+        )
+        .await?;
     Ok(())
 }
 
@@ -171,18 +233,23 @@ async fn health(State(state): State<AppState>) -> Response {
 }
 
 async fn list_devices(State(state): State<AppState>) -> Result<Json<Vec<String>>, ApiError> {
-    let mut devices = state
+    let mut cursor = state
         .readings
-        .distinct("device_id", doc! {})
+        .aggregate(vec![
+            doc! { "$group": { "_id": "$device_id" } },
+            doc! { "$sort": { "_id": 1 } },
+        ])
         .await
-        .map_err(ApiError::Database)?
-        .into_iter()
-        .map(|value| match value {
-            Bson::String(device_id) => Ok(device_id),
-            _ => Err(ApiError::InvalidStoredData),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    devices.sort();
+        .map_err(ApiError::Database)?;
+    let mut devices = Vec::new();
+    while let Some(document) = cursor.try_next().await.map_err(ApiError::Database)? {
+        devices.push(
+            document
+                .get_str("_id")
+                .map_err(|_| ApiError::InvalidStoredData)?
+                .to_owned(),
+        );
+    }
     Ok(Json(devices))
 }
 
@@ -206,20 +273,52 @@ async fn list_readings(
         "device_id": device_id,
         "timestamp": time_range,
     };
+
+    let mut averages_cursor = state
+        .readings
+        .aggregate(vec![
+            doc! { "$match": filter.clone() },
+            doc! {
+                "$group": {
+                    "_id": Bson::Null,
+                    "humidity_percent": { "$avg": "$humidity_percent" },
+                    "soil_ph": { "$avg": "$soil_ph" },
+                    "temperature_c": { "$avg": "$temperature_c" },
+                }
+            },
+        ])
+        .await
+        .map_err(ApiError::Database)?;
+    let averages = match averages_cursor
+        .try_next()
+        .await
+        .map_err(ApiError::Database)?
+    {
+        Some(document) => reading_averages(&document)?,
+        None => ReadingAverages::default(),
+    };
+
     let mut cursor = state
         .readings
         .find(filter)
-        .sort(doc! { "timestamp": -1 })
-        .limit(MAX_READINGS_PER_DEVICE)
+        .projection(doc! {
+            "_id": 0,
+            "timestamp": 1,
+            "humidity_percent": 1,
+            "soil_ph": 1,
+            "temperature_c": 1,
+        })
+        .batch_size(100000)
         .await
         .map_err(ApiError::Database)?;
+
     let mut readings = Vec::new();
     while let Some(document) = cursor.try_next().await.map_err(ApiError::Database)? {
         readings.push(reading_point(&document)?);
     }
-    // A consulta busca os registros mais recentes primeiro e a interface plota em ordem temporal.
-    readings.reverse();
-    Ok(Json(ReadingsResponse { readings }))
+    // Mantém os pontos do gráfico em ordem cronológica sem ordenar cada leitura no MongoDB.
+    readings.sort_unstable_by_key(|reading| reading.timestamp_ms);
+    Ok(Json(ReadingsResponse { readings, averages }))
 }
 
 async fn create_reading(
@@ -251,9 +350,9 @@ async fn create_reading_batch(
             "readings must contain at least one item",
         ));
     }
-    if batch.readings.len() > MAX_DOCUMENTS_PER_WRITE {
+    if batch.readings.len() > MAX_READINGS_PER_REQUEST {
         return Err(ApiError::BadRequest(
-            "readings cannot contain more than 1000 items",
+            "readings cannot contain more than 6000 items",
         ));
     }
 
@@ -561,9 +660,17 @@ fn reading_point(document: &Document) -> Result<ReadingPoint, ApiError> {
     })
 }
 
+fn reading_averages(document: &Document) -> Result<ReadingAverages, ApiError> {
+    Ok(ReadingAverages {
+        humidity_percent: optional_number(document, "humidity_percent")?,
+        soil_ph: optional_number(document, "soil_ph")?,
+        temperature_c: optional_number(document, "temperature_c")?,
+    })
+}
+
 fn optional_number(document: &Document, field: &str) -> Result<Option<f64>, ApiError> {
     match document.get(field) {
-        None => Ok(None),
+        None | Some(Bson::Null) => Ok(None),
         Some(Bson::Double(value)) => Ok(Some(*value)),
         Some(Bson::Int32(value)) => Ok(Some(f64::from(*value))),
         Some(Bson::Int64(value)) => Ok(Some(*value as f64)),
@@ -678,6 +785,19 @@ mod tests {
         assert_eq!(point.timestamp_ms, 1_795_548_600_000);
         assert_eq!(point.soil_ph, Some(6.5));
         assert_eq!(point.humidity_percent, None);
+    }
+
+    #[test]
+    fn response_includes_averages_and_omits_unmeasured_metrics() {
+        let document = doc! {
+            "humidity_percent": 54.25,
+            "soil_ph": Bson::Null,
+        };
+        let averages = reading_averages(&document).unwrap();
+
+        assert_eq!(averages.humidity_percent, Some(54.25));
+        assert_eq!(averages.soil_ph, None);
+        assert_eq!(averages.temperature_c, None);
     }
 
     #[tokio::test]
