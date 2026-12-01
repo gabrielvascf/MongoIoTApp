@@ -25,7 +25,6 @@ use tokio::{
 
 const LISTEN_BACKLOG: u32 = 4096;
 
-const MAX_READINGS_PER_DEVICE: i64 = 30 * 24 * 60;
 const MAX_READINGS_PER_REQUEST: usize = 6000;
 const WRITE_BATCH_WINDOW: Duration = Duration::from_millis(10);
 const MAX_DOCUMENTS_PER_WRITE: usize = 1000;
@@ -274,6 +273,7 @@ async fn list_readings(
         "device_id": device_id,
         "timestamp": time_range,
     };
+
     let mut averages_cursor = state
         .readings
         .aggregate(vec![
@@ -301,16 +301,23 @@ async fn list_readings(
     let mut cursor = state
         .readings
         .find(filter)
-        .sort(doc! { "timestamp": -1 })
-        .limit(MAX_READINGS_PER_DEVICE)
+        .projection(doc! {
+            "_id": 0,
+            "timestamp": 1,
+            "humidity_percent": 1,
+            "soil_ph": 1,
+            "temperature_c": 1,
+        })
+        .batch_size(100000)
         .await
         .map_err(ApiError::Database)?;
+
     let mut readings = Vec::new();
     while let Some(document) = cursor.try_next().await.map_err(ApiError::Database)? {
         readings.push(reading_point(&document)?);
     }
-    // A consulta busca os registros mais recentes primeiro e a interface plota em ordem temporal.
-    readings.reverse();
+    // Mantém os pontos do gráfico em ordem cronológica sem ordenar cada leitura no MongoDB.
+    readings.sort_unstable_by_key(|reading| reading.timestamp_ms);
     Ok(Json(ReadingsResponse { readings, averages }))
 }
 
