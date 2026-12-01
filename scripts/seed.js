@@ -1,10 +1,10 @@
 const DEVICE_COUNT = 100;
-const DAYS = 30*6;
+const DAYS = 30*12;
 const MINUTES_PER_DAY = 24 * 60;
 const MINUTE_MS = 60 * 1000;
 const READINGS_PER_DEVICE = DAYS * MINUTES_PER_DAY;
 const EXPECTED_READINGS = DEVICE_COUNT * READINGS_PER_DEVICE;
-const BATCH_SIZE = 1000;
+const BATCH_SIZE = 6000;
 
 const sensorProfiles = [
   { suffix: 'H', sensors: ['humidity_percent'] },
